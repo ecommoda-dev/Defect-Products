@@ -1,15 +1,18 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// defect-products-worker — EcomModa v1.2.0
+// defect-products-worker — EcomModa v1.3.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs · R2: IMAGES → defect-products-images
 //
-// skills: worker-builder v3.10.0 · constants v4.4.0 · shopify-graphql-helper v2.4.0 — 02-11-2026
+// skills: worker-builder v3.10.0 · constants v6.5.0 (§1 API Version فقط) · shopify-graphql-helper v3.4.0 (§1B 2026-10 فقط) — 27-12-2026
 //
 // ديفوهات — تسجيل قطعة فيها عيب: خصم 1 من المخزون (available) + سجل رقمي
 // (D1) + صور اختيارية (R2). القطعة بتتصلّح فبترجع للستوك +1، أو بتتعلّم
 // غير قابلة للإصلاح فبتفضل سجل. الأداة صفحة جوّه هب المخزن.
 //
+// CHANGELOG v1.3.0 (27-12-2026) — Shopify Admin API 2026-01 → 2026-10 (URL الـ GraphQL في shopifyGQL + سطر diag)
+//   🟡 `ProductVariant.barcode` deprecated (= أول باركود بس) — لسه مستخدم في VARIANT_FIELDS · normalizeVariant ·
+//      فلتر المطابقة التامة في lookupBarcode (متغيّر بأكتر من باركود ممكن يتفلتر لو اتمسح غير الأول). شغّال على 2026-10.
 // CHANGELOG v1.2.0 (27-12-2026) — تجهيز Shopify Admin API 2026-10 (graphql-helper §1B-ب) — شغّال على 2026-01 كمان
 //   🔴 `inventoryAdjustQuantities` بقى بيبعت `changeFromQuantity` (إلزامي من 2026-04 — غيابه INVALID_FIELD_ARGUMENTS
 //      ومفيش أي خصم/رجوع للستوك). القيمة = available على LOCATION_ID قبل الكتابة: الخصم = `available_before` (اتقرا
@@ -35,7 +38,7 @@
 // §CONSTANTS
 // ══════════════════════════════════════════════════════════════
 const TOOL_NAME      = 'defect_products';
-const WORKER_VERSION = '1.2.0';
+const WORKER_VERSION = '1.3.0';
 
 // الأداة دي واجهة واحدة (صفحة في هب المخزن) — القايمة البيضاء لـ appId مقفولة.
 const AUTH_APPS = new Set([TOOL_NAME]);
@@ -522,7 +525,7 @@ async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify',
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let resp, text;
     try {
-      resp = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/2026-01/graphql.json`, {
+      resp = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/2026-10/graphql.json`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
         body:    JSON.stringify({ query, variables }),
@@ -1906,7 +1909,7 @@ export default {
             add(!!loc.data.location?.isActive, 'LOCATION_ID → موقع', loc.data.location ? `${loc.data.location.name} (${loc.data.location.isActive ? 'فعّال' : 'متوقف'})` : 'مش لاقي الموقع');
           } catch (e) { add(false, 'LOCATION_ID → موقع', e.message); }
         } catch (e) { add(false, 'شوبيفاي', e.message); }
-        add(true, 'نسخة الـ API', 'API 2026-01 — @idempotent اختياري ومستخدم؛ إلزامي من 2026-04');
+        add(true, 'نسخة الـ API', 'API 2026-10 — @idempotent + changeFromQuantity إلزاميين ومستخدمين');
         add(true, 'CORS', `Origin الحالي: ${request.headers.get('Origin') || '(مفيش)'} · المسموح: ${ALLOWED_ORIGINS.join(', ')}`);
         add(true, 'التوقيت', `${cairoDate()} (إزاحة القاهرة ${cairoOffsetMinutes(new Date())} دقيقة)`);
         return json({

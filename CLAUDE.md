@@ -6,7 +6,7 @@
 
 **بتعمل إيه:** الموظف بيسجّل قطعة فيها عيب → بتتخصم 1 من مخزون شوبيفاي (`available`)، وبتتحط في **مخزن رقمي** (سجل بكل التفاصيل + صور اختيارية). القطعة القابلة للإصلاح لما تتصلّح بترجع للستوك +1، وغير القابلة بتفضل سجل. + تاب سجل العمليات.
 **مين بيستخدمها:** المخزن (كل موظف)
-**الإصدار:** Worker `v1.2.0`
+**الإصدار:** Worker `v1.3.0`
 
 > 🔴 **الريبو ده Worker فقط.** الواجهة صفحة جوّه هب المخزن (`Warehouse-Operations-Center`) باسم `Defect-Products.html` (قاعدة `constants` §5.2) — سابقة `Bosta-Orders-Shipped-Scanner`.
 
@@ -121,19 +121,22 @@ node docs/worker-check.mjs       # 57 اختبار سلوكي محلي (D1/R2/ش
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
 | ecommoda-worker-builder | v3.10.0 |
-| ecommoda-constants | v4.4.0 |
-| shopify-graphql-helper | v2.4.0 |
+| ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
+| shopify-graphql-helper | v3.4.0 (§1B-ب/ج — بنود 2026-10 فقط: `changeFromQuantity` · STALE — باقي البنود ماتراجعتش) |
 
-آخر مطابقة: 02-11-2026 · `index.js` v1.1.0
+آخر مطابقة: 27-12-2026 · `index.js` v1.3.0 (Shopify Admin API `2026-10`)
 ✅ الواجهة اتبنت (`Defect-Products.html` في هب المخزن v1.70.0 + `apiUpload`/`apiGetBlob` في `core.js` الهبّين) — الفحص: صفحة 107 بند · api-layer 16 بند.
 🔴 معلّقة: إنشاء الـ Worker `defect-products-worker` + `WORKER_SECRET` (= `warehouse_ops`) + `CLIENT_ID`/`CLIENT_SECRET` + Promote + Build watch paths (أحمد — في الآخر) · تسجيل الأداة في `ecommoda-constants` (فهرس tool→ريبو + عضو `warehouse_ops` رقم ١١ + الـ bucket/binding + قيم اللوج) — `SKILLS-UPDATE-PACK.md` · الاختبار الحي على SKU تجريبي بعد إنشاء الـ Worker.
 
 ## مسائل مفتوحة
 
+- 🟡 **`ProductVariant.barcode` deprecated** (على 2026-10 بيرجّع أول باركود بس) — لسه في `VARIANT_FIELDS` و`normalizeVariant` وفلتر المطابقة التامة في `lookupBarcode` (`n.barcode === barcode`): متغيّر بأكتر من باركود، مسح غير الأول بيلاقيه بحث شوبيفاي وبعدين الفلتر بيشيله. الهجرة لـ `barcodes(first: 20) { nodes { type value } }` (graphql-helper §1B-د) لما الأداة تتفتح.
+- ⚠️ **ما اتجرّبش حي على 2026-10** — مطلوب: تسجيل + خصم · اتصلحت (+1) · إلغاء (+1) · رد ضايع ثم إعادة = مرة واحدة · رصيد اتغيّر بين القراءة والكتابة → مفيش كتابة.
+
 - موقع الـ bucket ENAM (الافتراضي) بينما D1 في FRA — لو اتضح بطء في عرض الصور يتعاد إنشاء الـ bucket (لسه فاضي) بـ location hint أوروبي.
 - مسح الصور اليتيمة وتقرير المساحة (`reconcile_images` / `get_storage_stats` من الملف الأصلي) مؤجّلين — مش في v1.0.0.
 - `resolve_unconfirmed` (حسم يدوي لعملية مخزون عدّت نافذة الـ 30 دقيقة) مؤجّل — الحالة نادرة بفضل `@idempotent`؛ حاليًا بتظهر «يحتاج مراجعة» في `get_status_counts`.
 
-آخر تحديث: 02-11-2026 — 10:52
+آخر تحديث: 27-12-2026 — 21:21
 
 </div>
