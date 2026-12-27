@@ -1,6 +1,6 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// defect-products-worker — EcomModa v1.0.0
+// defect-products-worker — EcomModa v1.2.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs · R2: IMAGES → defect-products-images
 //
@@ -10,6 +10,20 @@
 // (D1) + صور اختيارية (R2). القطعة بتتصلّح فبترجع للستوك +1، أو بتتعلّم
 // غير قابلة للإصلاح فبتفضل سجل. الأداة صفحة جوّه هب المخزن.
 //
+// CHANGELOG v1.2.0 (27-12-2026) — تجهيز Shopify Admin API 2026-10 (graphql-helper §1B-ب) — شغّال على 2026-01 كمان
+//   🔴 `inventoryAdjustQuantities` بقى بيبعت `changeFromQuantity` (إلزامي من 2026-04 — غيابه INVALID_FIELD_ARGUMENTS
+//      ومفيش أي خصم/رجوع للستوك). القيمة = available على LOCATION_ID قبل الكتابة: الخصم = `available_before` (اتقرا
+//      قبل إدخال الصف) · الرجوع للستوك = قراءة حيّة (`readAvailable`) وقت الـ claim.
+//   🔴 المفتاح `<requestId>:<deduct|restock|cancel>:<changeFrom>` — input مختلف عمره ما يعيد استخدام مفتاح.
+//      الإعادة بتبعت **نفس** changeFrom بتاع أول محاولة (الخصم من D1 · الرجوع للستوك من `extra.changeFrom` في صف
+//      السجل `warning`) — مفيش لقيه = رفض ومراجعة يدوية، مش كتابة عمياء.
+//   🔴 `CHANGE_FROM_QUANTITY_STALE` / `IDEMPOTENCY_KEY_PARAMETER_MISMATCH` → قراءة available:
+//      إعادة + = changeFrom ± 1 → نجاح (`confirmedByRead`) · أول محاولة ≠ المتوقع → rejected (مفيش أثر) ·
+//      أول محاولة = المتوقع أو أي تعارض في إعادة → unknown (الصف بيفضل `unconfirmed`، مفيش كتابة تانية).
+//   🔴 `IDEMPOTENCY_CONCURRENT_REQUEST` → نفس القراءة: إعادة + = المتوقع → نجاح، غير كده unknown (عمره ما بيبقى rejected) ·
+//      `IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED` → rejected برسالة صريحة.
+//   🟠 فحوصات ما قبل الكتابة (`available_before` = null · مفتاح غير صالح · `LOCATION_ID`) → `StockError` مش `Error` عادي:
+//      أول محاولة = rejected (مفيش نداء لشوبيفاي أصلًا — كانت بتطلع unknown غلط) · إعادة = unknown + مراجعة يدوية.
 // CHANGELOG v1.1.0 (02-11-2026) — عمود البراند + رابط الفاريانت
 //   • get_defects / get_defects_export بيرجّعوا `vendor` (البراند) لكل صف — بيتجاب من شوبيفاي وقت القراءة
 //     (مفيش عمود جديد في D1 → مفيش migration) مع كاش في الـ isolate. فشل شوبيفاي = vendor:null (مش بيوقّف القايمة).
@@ -21,7 +35,7 @@
 // §CONSTANTS
 // ══════════════════════════════════════════════════════════════
 const TOOL_NAME      = 'defect_products';
-const WORKER_VERSION = '1.1.0';
+const WORKER_VERSION = '1.2.0';
 
 // الأداة دي واجهة واحدة (صفحة في هب المخزن) — القايمة البيضاء لـ appId مقفولة.
 const AUTH_APPS = new Set([TOOL_NAME]);
@@ -51,8 +65,9 @@ const SIDES   = ['right', 'left', 'both'];   // اليمين · اليسار · 
 const ORIGINS = ['new', 'return'];           // جديد · مرتجع
 
 // عمليات المخزون الثلاثة: كل واحدة ليها delta وسبب شوبيفاي ومفتاح idempotency ثابت.
-// المفتاح = request_id + لاحقة، يعني إعادة نفس العملية بتدّي نفس نتيجة شوبيفاي
+// المفتاح = request_id + لاحقة + changeFrom (v1.2.0)، يعني إعادة نفس العملية بتدّي نفس نتيجة شوبيفاي
 // الأصلية بدل ما تتنفّذ تاني (@idempotent — متاح من API 2026-01، وإلزامي من 2026-04).
+// 2026-04+: `changeFromQuantity` إلزامي كمان → STALE بيتفحص قبل المفتاح (التفاصيل عند shopifyAdjustAvailable).
 const STOCK_OPS = {
   deduct:  { delta: -1, reason: 'damaged',    keySuffix: 'deduct'  },
   repair:  { delta:  1, reason: 'restock',    keySuffix: 'restock' },
@@ -675,10 +690,27 @@ class StockError extends Error {
 //    بنفس المفتاح — مش رفض، فتتصنّف unknown.
 const UNKNOWN_OUTCOME_RE = /فشل الاتصال|ردّت HTTP|مش JSON|بدون data|idempoten|in progress|being processed/i;
 
-async function shopifyAdjustAvailable(env, token, { inventoryItemId, delta, reason, refUri, key, costLog }) {
+// v1.2.0 (graphql-helper §1B-ب — 2026-04+): `changeFromQuantity` **إلزامي** على `inventoryAdjustQuantities`
+//   (غيابه = INVALID_FIELD_ARGUMENTS ومفيش كتابة — اتجرّب حيًا). القيمة = available على شوبيفاي **قبل** الكتابة،
+//   ومكتوبة جوّه المفتاح (`<requestId>:<suffix>:<changeFrom>`) — input مختلف عمره ما يعيد استخدام مفتاح.
+//   🔴 STALE بيتفحص **قبل** المفتاح: على إعادة بعد رد ضايع، STALE ممكن يكون معناه إن الأولى نجحت →
+//      بنقرا available: = changeFrom + delta → نجاح (`confirmedByRead`). غير كده: أول محاولة = rejected (مفيش أثر)،
+//      إعادة = unknown برسالة تعارض صريحة (مفيش كتابة عمياء — المراجعة من تاريخ المخزون).
+//   🔴 `IDEMPOTENCY_CONCURRENT_REQUEST` (نفس المفتاح لسه شغّال) = نفس قراءة STALE، بس عمره ما بيبقى rejected:
+//      إعادة + = المتوقع → نجاح، غير كده unknown («النتيجة مش معروفة»). `IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED` → رسالة صريحة،
+//      rejected (المحاولة اللي فشلت بنفس المفتاح ما كتبتش، والنداء ده ما كتبش).
+//   🟠 فحوصات ما قبل الكتابة (مفتاح غير صالح · `changeFrom` مش رقم زي `available_before` = null · `LOCATION_ID`) =
+//      **مفيش أي نداء لشوبيفاي** → `StockError` بـ `rejected` في أول محاولة (كانت `Error` عادي فبتتصنّف unknown غلط)،
+//      وفي الإعادة `unknown` (المحاولة الأولى ممكن تكون كتبت — مراجعة يدوية من تاريخ المخزون).
+async function shopifyAdjustAvailable(env, token, { inventoryItemId, delta, reason, refUri, key, changeFrom, retry = false, costLog }) {
+  const preflight = (msg) => new StockError(msg + (retry ? ' — راجع تاريخ المخزون في شوبيفاي قبل أي إعادة' : ''),
+    retry ? 'unknown' : 'rejected');
   // المفتاح بيتلزق في نص الاستعلام كـ literal — لازم شكله محكوم.
-  if (!/^[A-Za-z0-9:_-]{8,120}$/.test(key)) throw new Error('idempotency key غير صالح');
-  const locationId = requireLocationId(env);
+  if (!/^[A-Za-z0-9:_-]{8,120}$/.test(key)) throw preflight('idempotency key غير صالح — مفيش كتابة');
+  // ⛔ null بيلغي الحماية (ممنوع في الستاك) — والغياب بيترفض من شوبيفاي
+  if (!Number.isInteger(changeFrom)) throw preflight('changeFromQuantity غير معروف (الرصيد قبل الكتابة مش محفوظ) — مفيش كتابة');
+  let locationId;
+  try { locationId = requireLocationId(env); } catch (e) { throw preflight(e.message); }
   const query = `
     mutation inventoryAdjustQuantities($input: InventoryAdjustQuantitiesInput!) {
       inventoryAdjustQuantities(input: $input) @idempotent(key: ${JSON.stringify(key)}) {
@@ -693,7 +725,8 @@ async function shopifyAdjustAvailable(env, token, { inventoryItemId, delta, reas
         reason,
         name: 'available',
         referenceDocumentUri: refUri,
-        changes: [{ delta, inventoryItemId: `gid://shopify/InventoryItem/${inventoryItemId}`, locationId }],
+        changes: [{ delta, inventoryItemId: `gid://shopify/InventoryItem/${inventoryItemId}`, locationId,
+                    changeFromQuantity: changeFrom }],
       },
     }, 'inventoryAdjustQuantities', costLog);
   } catch (e) {
@@ -703,6 +736,38 @@ async function shopifyAdjustAvailable(env, token, { inventoryItemId, delta, reas
   const errs   = result?.userErrors || [];
   if (errs.length) {
     const msg = errs.map(e => e.message).join(' | ');
+    const stale      = errs.some(e => e.code === 'CHANGE_FROM_QUANTITY_STALE');
+    const mismatch   = errs.some(e => e.code === 'IDEMPOTENCY_KEY_PARAMETER_MISMATCH');
+    const concurrent = errs.some(e => e.code === 'IDEMPOTENCY_CONCURRENT_REQUEST');
+    if (errs.some(e => e.code === 'IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED')) {
+      throw new StockError('inventoryAdjustQuantities: محاولة سابقة بنفس مفتاح العملية فشلت على شوبيفاي — '
+        + 'مفيش أي كتابة اتعملت في النداء ده؛ راجع تاريخ المخزون في شوبيفاي قبل أي إعادة', 'rejected');
+    }
+    if (concurrent) {
+      let now = null;
+      try { now = await readAvailable(env, token, inventoryItemId, costLog); } catch { /* القراءة فشلت → unknown */ }
+      if (retry && now === changeFrom + delta) {
+        return { createdAt: null, delta, quantityAfterChange: now, confirmedByRead: true };
+      }
+      throw new StockError('inventoryAdjustQuantities: نفس العملية لسه شغّالة على شوبيفاي — النتيجة مش معروفة لسه '
+        + `(الرصيد دلوقتي ${now ?? 'غير معروف'})؛ استنى ثواني واستخدم «إعادة المحاولة» لنفس العملية`, 'unknown');
+    }
+    if (stale || mismatch) {
+      let now = null;
+      try { now = await readAvailable(env, token, inventoryItemId, costLog); } catch { /* القراءة فشلت → تعارض */ }
+      if (now === changeFrom + delta) {
+        // إعادة بنفس المفتاح و changeFrom الأصلي → الأولى اتنفّذت والرد ضاع (قاعدة ١) = نجاح.
+        if (retry) return { createdAt: null, delta, quantityAfterChange: now, confirmedByRead: true };
+        // أول محاولة: يا إما retry جوّه shopifyGQL بعد رد ضايع (اتنفّذت)، يا إما بيعة/حركة بنفس القيمة بين القراءة
+        // والكتابة (ما اتنفّذتش) — مانقدرش نفرّق → unknown (الصف بيفضل، ومفيش كتابة تانية في النداء ده).
+        throw new StockError(`inventoryAdjustQuantities: الرصيد اتغيّر لحظة الكتابة لنفس القيمة المتوقعة (${now}) — `
+          + 'مش متأكدين العملية اتنفّذت ولا لأ؛ راجع تاريخ المخزون في شوبيفاي', 'unknown');
+      }
+      const why = `الرصيد على شوبيفاي اتغيّر (كان ${changeFrom}، دلوقتي ${now ?? 'غير معروف'}) — مفيش أي كتابة اتعملت في النداء ده`;
+      // إعادة: ماينفعش نعرف الأولى اتنفّذت ولا لأ → unknown (مفيش كتابة عمياء). أول محاولة: الرفض قبل أي كتابة → rejected.
+      throw new StockError('inventoryAdjustQuantities: ' + why + (retry ? ' — راجع تاريخ المخزون في شوبيفاي قبل أي إعادة' : ''),
+        (retry || mismatch) ? 'unknown' : 'rejected');
+    }
     throw new StockError('inventoryAdjustQuantities: ' + msg, UNKNOWN_OUTCOME_RE.test(msg) ? 'unknown' : 'rejected');
   }
   // ③ تأكيد الـ payload — مجموعة تعديل فاضية أو بدلتا مختلفة معناها إن حاجة ما حصلتش زي المطلوب
@@ -712,6 +777,26 @@ async function shopifyAdjustAvailable(env, token, { inventoryItemId, delta, reas
     throw new StockError('inventoryAdjustQuantities: شوبيفاي ما أكدتش تعديل الكمية', 'unknown');
   }
   return { createdAt: group.createdAt, delta: change.delta, quantityAfterChange: change.quantityAfterChange ?? null };
+}
+
+// ─── §SHOPIFY::readAvailable — available الحي على LOCATION_ID (v1.2.0) ───
+// المصدر الوحيد لـ `changeFromQuantity` لما مايكونش محفوظ (رجوع الستوك). الصنف اللي مالوش inventoryLevel
+// في الموقع بيترمي صراحةً (`ITEM_NOT_STOCKED_AT_LOCATION` مش موجود في userErrors على 2026-10).
+async function readAvailable(env, token, inventoryItemId, costLog = null) {
+  const gql = `
+    query ReadAvailable($id: ID!, $loc: ID!) {
+      inventoryItem(id: $id) {
+        id
+        inventoryLevel(locationId: $loc) { quantities(names: ["available"]) { name quantity } }
+      }
+    }`;
+  const data = await shopifyGQL(env, token, gql,
+    { id: `gid://shopify/InventoryItem/${inventoryItemId}`, loc: requireLocationId(env) }, 'readAvailable', costLog);
+  const level = data.data?.inventoryItem?.inventoryLevel;
+  if (!level) throw new Error('readAvailable: الصنف مش موجود أو مش مفعّل في موقع المخزن');
+  const q = quantityOf(level, 'available');
+  if (!Number.isInteger(q)) throw new Error('readAvailable: شوبيفاي ما رجّعتش رصيد available');
+  return q;
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -838,7 +923,10 @@ const stockLabel = (v) => `${v.sku}${v.productTitle ? ' — ' + v.productTitle :
 
 // ─── §DEFECTS::stockOp — عملية مخزون واحدة بمفتاح ثابت ───
 // الحالات: done | rejected (مفيش أثر) | unknown (ممكن تكون اتنفّذت).
-async function runStockOp(env, token, row, op) {
+// v1.2.0: `changeFrom` = available قبل الكتابة (إلزامي من 2026-04) — والمفتاح فيه القيمة دي:
+//   `<requestId>:<deduct|restock|cancel>:<changeFrom>`. الإعادة **لازم** تبعت نفس `changeFrom` بتاع أول محاولة
+//   (الخصم: `available_before` في D1 · الرجوع للستوك: `changeFrom` من صف السجل غير المؤكد) — وإلا الإعادة تبقى عملية جديدة.
+async function runStockOp(env, token, row, op, { changeFrom, retry = false } = {}) {
   const spec = STOCK_OPS[op];
   const costLog = [];
   try {
@@ -847,13 +935,14 @@ async function runStockOp(env, token, row, op) {
       delta:  spec.delta,
       reason: spec.reason,
       refUri: `gid://Defect-Products/Defect/${row.id}`,
-      key:    `${row.request_id}:${spec.keySuffix}`,
+      key:    `${row.request_id}:${spec.keySuffix}:${changeFrom}`,
+      changeFrom, retry,
       costLog,
     });
-    return { state: 'done', ...res, costLog };
+    return { state: 'done', ...res, changeFrom, costLog };
   } catch (e) {
-    if (e instanceof StockError) return { state: e.kind, error: e.message, costLog };
-    return { state: 'unknown', error: e.message, costLog };
+    if (e instanceof StockError) return { state: e.kind, error: e.message, changeFrom, costLog };
+    return { state: 'unknown', error: e.message, changeFrom, costLog };
   }
 }
 
@@ -974,9 +1063,12 @@ async function replayRegister(request, env, employee, existing) {
 
 // تنفيذ الخصم + تحديث الحالة + سجل واحد. first=true → فشل صريح بيمسح الصف (مفيش أثر).
 async function finishDeduct(request, env, token, employee, row, v, typeName, { first }) {
-  const res = await runStockOp(env, token, row, 'deduct');
+  // `available_before` = available اللي اتقرا من شوبيفاي قبل إدخال الصف مباشرةً — نفس القيمة في كل إعادة (المفتاح ثابت).
+  const res = await runStockOp(env, token, row, 'deduct',
+    { changeFrom: row.available_before == null ? null : Number(row.available_before), retry: !first });
   const baseExtra = { defectId: row.id, requestId: row.request_id, stockMode: 'deduct', defectType: typeName,
-                      side: row.side, origin: row.origin, repairable: !!row.repairable, queryCost: res.costLog };
+                      side: row.side, origin: row.origin, repairable: !!row.repairable, queryCost: res.costLog,
+                      changeFrom: res.changeFrom ?? null, ...(res.confirmedByRead ? { confirmedByRead: true } : {}) };
 
   if (res.state === 'done') {
     const after = res.quantityAfterChange ?? (row.available_before != null ? row.available_before - 1 : null);
@@ -1113,11 +1205,30 @@ async function repairDefect(request, env, employee, row) {
     doneMsg: 'اتسجّلت اتصلحت واتضاف 1 للستوك.', noteWord: 'اتصلحت — إضافة 1 للستوك' });
 }
 
+// v1.2.0 — `changeFrom` بتاع أول محاولة رجوع للستوك اللي لسه معلّقة (مفيش عمود له في `defects` → من `extra` في السجل).
+// صف `warning` = «غير مؤكد» أو «اتنفّذ والـ D1 فشل» — الاتنين الإعادة فيهم بنفس المفتاح. من وقت الـ claim بس
+// (`status_changed_at`) عشان صف من محاولة قديمة اترفضت مايتاخدش.
+async function pendingChangeFrom(db, row, op) {
+  const found = await db.prepare(`
+    SELECT json_extract(extra, '$.changeFrom') AS cf FROM logs
+    WHERE tool = ? AND type = ?
+      AND CAST(json_extract(extra, '$.defectId') AS INTEGER) = ?
+      AND json_extract(extra, '$.op') = ?
+      AND json_extract(extra, '$.result') = 'warning'
+      AND json_extract(extra, '$.changeFrom') IS NOT NULL
+      AND timestamp >= ?
+    ORDER BY id DESC LIMIT 1`)
+    .bind(TOOL_NAME, op === 'repair' ? 'repaired' : 'cancelled', row.id, op, row.status_changed_at || '').first();
+  const n = found ? Number(found.cf) : NaN;
+  return Number.isInteger(n) ? n : null;
+}
+
 // رجوع الكمية للستوك (اتصلح / إلغاء) — claim ذرّي + عملية مخزون بمفتاح ثابت + إنهاء الحالة.
 async function stockReturn(request, env, employee, row, { op, finalStatus, doneMsg, noteWord }) {
   assertEnv(env, 'shopify', 'stock');
   const now = new Date().toISOString();
 
+  let retry = false;
   if (row.restock_state === RESTOCK.NONE) {
     const claim = await env.DB.prepare(`
       UPDATE defects SET restock_state = ?, pending_op = ?, status_changed_at = ?, status_changed_by = ?
@@ -1136,11 +1247,29 @@ async function stockReturn(request, env, employee, row, { op, finalStatus, doneM
       return rejectWith(request, env, { employee, defect: row, stage: 'lookup',
         message: 'عملية المخزون دي لسه غير مؤكدة من وقت طويل — راجع تاريخ المخزون في شوبيفاي (المرجع Defect/' + row.id + ') قبل أي إعادة' });
     }
+    retry = true;
   }
 
   const token = await getAccessToken(env);
-  const res = await runStockOp(env, token, row, op);
-  const baseExtra = { defectId: row.id, requestId: row.request_id, op, queryCost: res.costLog };
+  // v1.2.0 — `changeFromQuantity`: أول محاولة = قراءة حيّة دلوقتي؛ الإعادة = **نفس** قيمة أول محاولة (من صف السجل
+  // غير المؤكد) عشان المفتاح يفضل هو هو. من غيرها مانقدرش نفرّق «الأولى اتنفّذت» من «لأ» → مفيش كتابة، مراجعة يدوية.
+  let res;
+  if (!retry) {
+    let changeFrom = null;
+    try { changeFrom = await readAvailable(env, token, row.inventory_item_id); }
+    catch (e) { res = { state: 'rejected', error: `تعذّر قراءة الرصيد قبل الكتابة — ${e.message}`, costLog: [] }; }
+    if (!res) res = await runStockOp(env, token, row, op, { changeFrom });
+  } else {
+    const changeFrom = await pendingChangeFrom(env.DB, row, op);
+    if (changeFrom == null) {
+      return rejectWith(request, env, { employee, defect: row, stage: 'lookup',
+        message: 'عملية المخزون السابقة على القطعة دي غير مؤكدة ومش لاقيين الرصيد اللي اتبنت عليه — '
+          + 'راجع تاريخ المخزون في شوبيفاي (المرجع Defect/' + row.id + ') قبل أي إعادة' });
+    }
+    res = await runStockOp(env, token, row, op, { changeFrom, retry: true });
+  }
+  const baseExtra = { defectId: row.id, requestId: row.request_id, op, queryCost: res.costLog,
+                      changeFrom: res.changeFrom ?? null, ...(res.confirmedByRead ? { confirmedByRead: true } : {}) };
 
   if (res.state === 'done') {
     const done = new Date().toISOString();

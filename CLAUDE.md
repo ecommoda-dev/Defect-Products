@@ -6,7 +6,7 @@
 
 **بتعمل إيه:** الموظف بيسجّل قطعة فيها عيب → بتتخصم 1 من مخزون شوبيفاي (`available`)، وبتتحط في **مخزن رقمي** (سجل بكل التفاصيل + صور اختيارية). القطعة القابلة للإصلاح لما تتصلّح بترجع للستوك +1، وغير القابلة بتفضل سجل. + تاب سجل العمليات.
 **مين بيستخدمها:** المخزن (كل موظف)
-**الإصدار:** Worker `v1.1.0`
+**الإصدار:** Worker `v1.2.0`
 
 > 🔴 **الريبو ده Worker فقط.** الواجهة صفحة جوّه هب المخزن (`Warehouse-Operations-Center`) باسم `Defect-Products.html` (قاعدة `constants` §5.2) — سابقة `Bosta-Orders-Shipped-Scanner`.
 
@@ -61,7 +61,12 @@ type  : registered · status_changed · repaired · cancelled · image_added · 
 
 ## المخزون — القواعد
 
-- **كل عملية مخزون = `inventoryAdjustQuantities` بـ `delta` نسبي + `@idempotent(key: "<requestId>:<deduct|restock|cancel>")`** (API 2026-01: اختياري ومستخدم؛ **من 2026-04 إلزامي**). المفتاح ثابت لنفس العملية → إعادتها بتدّي نتيجة شوبيفاي الأصلية ومش بتتنفّذ تاني.
+- **كل عملية مخزون = `inventoryAdjustQuantities` بـ `delta` نسبي + `changeFromQuantity` + `@idempotent(key: "<requestId>:<deduct|restock|cancel>:<changeFrom>")`** (من Worker v1.2.0 — `changeFromQuantity` و`@idempotent` **إلزاميين من 2026-04**؛ غياب `changeFromQuantity` = `INVALID_FIELD_ARGUMENTS` ومفيش كتابة). المفتاح ثابت لنفس العملية → إعادتها بتدّي نتيجة شوبيفاي الأصلية ومش بتتنفّذ تاني.
+- 🔴 **`changeFromQuantity` = available على شوبيفاي قبل الكتابة** (graphql-helper §1B-ب): الخصم = `available_before` (اتقرا من `fetchVariant` قبل إدخال الصف) · الرجوع للستوك = قراءة حيّة (`readAvailable`) وقت الـ claim. **الإعادة لازم تبعت نفس القيمة** — الخصم من `defects.available_before`، والرجوع للستوك من `extra.changeFrom` في صف السجل `warning` بتاع المحاولة المعلّقة (مفيش عمود له في `defects` → مفيش migration). مفيش صف سجل = الإعادة **بتترفض** (مراجعة يدوية) بدل كتابة عمياء.
+- 🔴 **STALE بيتفحص قبل المفتاح:** إعادة بعد رد ضايع بترجع `CHANGE_FROM_QUANTITY_STALE` حتى لو الأولى نجحت → الـ Worker بيقرا available: = `changeFrom ± 1` في إعادة = نجاح (`confirmedByRead` في `extra`). أول محاولة: ≠ المتوقع = `rejected` (مفيش أثر) · = المتوقع = `unknown` (مانقدرش نفرّق retry داخلي من بيعة في نفس اللحظة). أي تعارض في إعادة = `unknown` ومفيش كتابة تانية.
+- 🔴 **`IDEMPOTENCY_CONCURRENT_REQUEST`** (نفس المفتاح لسه شغّال) = نفس قراءة STALE: في إعادة + = المتوقع → نجاح، غير كده **`unknown`** («النتيجة مش معروفة» — الصف `unconfirmed` والإعادة بنفس المفتاح) — عمره ما بيبقى `rejected`. **`IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED`** → `rejected` برسالة صريحة (مفيش كتابة).
+- 🟠 **فحوصات ما قبل الكتابة** (`available_before` = null · مفتاح غير صالح · `LOCATION_ID`) مابتنادييش شوبيفاي أصلًا: أول محاولة = `rejected` (الصف بيتمسح)، إعادة = `unknown` + «راجع تاريخ المخزون» (المحاولة الأولى ممكن تكون كتبت).
+- 🟡 **عمليات اتسابت غير مؤكدة من Worker v1.1.0** (قبل `changeFromQuantity`): الخصم بيتعاد عادي (`available_before` كان بيتسجّل في D1 قبل v1.2.0 كمان، والمفتاح الجديد فيه القيمة دي — الـ CAS بيمنع الخصم المزدوج)، لكن **الرجوع للستوك** (اتصلحت/إلغاء) صف سجله `warning` مافيهوش `extra.changeFrom` → الإعادة **بتترفض ومراجعة يدوية** من تاريخ المخزون في شوبيفاي (المرجع `Defect/<id>`)، مفيش كتابة. بعد 30 دقيقة كل المعلّق بيروح مراجعة يدوية أصلًا.
 - الأسباب: `damaged` (خصم) · `restock` (اتصلحت) · `correction` (إلغاء). `referenceDocumentUri = gid://Defect-Products/Defect/<id>` (بيظهر في تاريخ المخزون).
 - نتيجة النداء تلات حالات مش اتنين: **نجح ومتأكدين** · **رفض صريح** (مفيش أثر — الصف بيتمسح في أول تسجيل) · **معرفناش** (`unconfirmed` → warning؛ الإعادة بنفس المفتاح آمنة خلال 30 دقيقة، وبعدها مراجعة يدوية).
 - 🔴 **التسجيل بدون خصم** (الرصيد 0، بقرار الموظف) → `deduct_state='skipped'`: «اتصلحت» و«إلغاء» **مايضيفوش** للستوك (ما اتخصمش أصلًا). و`skip` مقبول بس لو الرصيد < 1.
@@ -95,7 +100,7 @@ Build watch paths : index.js + wrangler.toml   ← chip لكل ملف في سط�
 
 ## فخاخ الأداة دي
 
-- **ترقية API لـ `2026-04`+**: الميوتيشن بتتطلب `@idempotent` — الأداة دي جاهزة. **أدوات تانية في الستاك (الجرد وغيرها) مش جاهزة** → بند ترقية مفتوح، `grep` على كل الـ Workers قبل أي ترقية.
+- **ترقية API لـ `2026-04`+**: الميوتيشن بتتطلب `@idempotent` **و`changeFromQuantity`** — الأداة كانت جاهزة للأول بس، والتاني اتضاف في v1.2.0 (قبلها كل خصم/رجوع للستوك كان هيفشل على 2026-04+).
 - `LOCATION_ID` ناقص أو غلط = الرصيد يرجع `null` والتسجيل يتوقف (`hasLevel`) — `?action=diag` بيتحقق منه.
 - عملية مخزون معلّقة (`pending`/`unconfirmed`) على قطعة بتمنع أي عملية مخزون تانية عليها (مفيش تعارض بين اتصلحت وإلغاء).
 - `request_id` مصدره الواجهة (UUID لكل ضغطة «تسجيل»). الواجهة **لازم** تعيد استخدامه عند «إعادة المحاولة» ومايتولّدش جديد.
@@ -106,7 +111,7 @@ Build watch paths : index.js + wrangler.toml   ← chip لكل ملف في سط�
 
 ```bash
 node check-log-values.mjs        # قيم اللوج (exit 0 قبل أي تسليم)
-node docs/worker-check.mjs       # 47 اختبار سلوكي محلي (D1/R2/شوبيفاي مزيّفين) — exit 0
+node docs/worker-check.mjs       # 57 اختبار سلوكي محلي (D1/R2/شوبيفاي مزيّفين — بيحاكي changeFromQuantity/STALE/CONCURRENT/PREVIOUS_ATTEMPT_FAILED) — exit 0
 ```
 
 > ⚠️ `check-log-values.mjs` هنا نسخة ريبو `Inventory-Audit-Updater` — مفيهاش `CHECK_VERSION` ولا `(?<!\$)` اللي الـ skill بيذكرهم (نسخة v3.2)، وكل الريبوهات اللي فحصتها (`Courier-Names` · `COD-Payment-Center` · الهبّين) كذلك. التشيك عدّى (exit 0) وكود الأداة مفيهوش `${type}` في template، فمفيش false positive معروف.
