@@ -6,7 +6,7 @@
 
 **بتعمل إيه:** الموظف بيسجّل قطعة فيها عيب → بتتخصم 1 من مخزون شوبيفاي (`available`)، وبتتحط في **مخزن رقمي** (سجل بكل التفاصيل + صور اختيارية). القطعة القابلة للإصلاح لما تتصلّح بترجع للستوك +1، وغير القابلة بتفضل سجل. + تاب سجل العمليات.
 **مين بيستخدمها:** المخزن (كل موظف)
-**الإصدار:** Worker `v1.3.0`
+**الإصدار:** Worker `v1.4.0`
 
 > 🔴 **الريبو ده Worker فقط.** الواجهة صفحة جوّه هب المخزن (`Warehouse-Operations-Center`) باسم `Defect-Products.html` (قاعدة `constants` §5.2) — سابقة `Bosta-Orders-Shipped-Scanner`.
 
@@ -114,17 +114,17 @@ node check-log-values.mjs        # قيم اللوج (exit 0 قبل أي تسل�
 node docs/worker-check.mjs       # 57 اختبار سلوكي محلي (D1/R2/شوبيفاي مزيّفين — بيحاكي changeFromQuantity/STALE/CONCURRENT/PREVIOUS_ATTEMPT_FAILED) — exit 0
 ```
 
-> ⚠️ `check-log-values.mjs` هنا نسخة ريبو `Inventory-Audit-Updater` — مفيهاش `CHECK_VERSION` ولا `(?<!\$)` اللي الـ skill بيذكرهم (نسخة v3.2)، وكل الريبوهات اللي فحصتها (`Courier-Names` · `COD-Payment-Center` · الهبّين) كذلك. التشيك عدّى (exit 0) وكود الأداة مفيهوش `${type}` في template، فمفيش false positive معروف.
+> ✅ من 28-12-2026 `check-log-values.mjs` هو النسخة القانونية `CHECK_VERSION = 'v3.2'` (exit 0).
 
 ## بصمة المهارات
 
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
-| ecommoda-worker-builder | v3.10.0 |
+| ecommoda-worker-builder | v4.6.1 |
 | ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | shopify-graphql-helper | v3.4.0 (§1B-ب/ج — بنود 2026-10 فقط: `changeFromQuantity` · STALE — باقي البنود ماتراجعتش) |
 
-آخر مطابقة: 27-12-2026 · `index.js` v1.3.0 (Shopify Admin API `2026-10`)
+آخر مطابقة: 28-12-2026 · `index.js` v1.4.0 (Shopify Admin API `2026-10`)
 ✅ الواجهة اتبنت (`Defect-Products.html` في هب المخزن v1.70.0 + `apiUpload`/`apiGetBlob` في `core.js` الهبّين) — الفحص: صفحة 107 بند · api-layer 16 بند.
 🔴 معلّقة: إنشاء الـ Worker `defect-products-worker` + `WORKER_SECRET` (= `warehouse_ops`) + `CLIENT_ID`/`CLIENT_SECRET` + Promote + Build watch paths (أحمد — في الآخر) · تسجيل الأداة في `ecommoda-constants` (فهرس tool→ريبو + عضو `warehouse_ops` رقم ١١ + الـ bucket/binding + قيم اللوج) — `SKILLS-UPDATE-PACK.md` · الاختبار الحي على SKU تجريبي بعد إنشاء الـ Worker.
 
@@ -137,6 +137,6 @@ node docs/worker-check.mjs       # 57 اختبار سلوكي محلي (D1/R2/ش
 - مسح الصور اليتيمة وتقرير المساحة (`reconcile_images` / `get_storage_stats` من الملف الأصلي) مؤجّلين — مش في v1.0.0.
 - `resolve_unconfirmed` (حسم يدوي لعملية مخزون عدّت نافذة الـ 30 دقيقة) مؤجّل — الحالة نادرة بفضل `@idempotent`؛ حاليًا بتظهر «يحتاج مراجعة» في `get_status_counts`.
 
-آخر تحديث: 27-12-2026 — 21:21
+آخر تحديث: 28-12-2026 — Worker v1.4.0: مواءمة worker-builder v4.6.1 — سطرين شوبيفاي في diag (التطبيق + API version المطلوب/الفعلي من ثابت واحد) + الرصيد والتكلفة كسطور معلومة + التشيك v3.2 (صفر تغيير في منطق المخزون)
 
 </div>
