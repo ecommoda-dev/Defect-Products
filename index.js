@@ -1,15 +1,20 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// defect-products-worker — EcomModa v1.3.0
+// defect-products-worker — EcomModa v1.4.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs · R2: IMAGES → defect-products-images
 //
-// skills: worker-builder v3.10.0 · constants v6.5.0 (§1 API Version فقط) · shopify-graphql-helper v3.4.0 (§1B 2026-10 فقط) — 27-12-2026
+// skills: worker-builder v4.6.1 · constants v6.5.0 (§1 API Version فقط) · shopify-graphql-helper v3.4.0 (§1B 2026-10 فقط) — 28-12-2026
 //
 // ديفوهات — تسجيل قطعة فيها عيب: خصم 1 من المخزون (available) + سجل رقمي
 // (D1) + صور اختيارية (R2). القطعة بتتصلّح فبترجع للستوك +1، أو بتتعلّم
 // غير قابلة للإصلاح فبتفضل سجل. الأداة صفحة جوّه هب المخزن.
 //
+// CHANGELOG v1.4.0 (28-12-2026) — worker-builder v4.6.1 (صفر تغيير في منطق المخزون)
+//   🟡 ثابت واحد SHOPIFY_API_VERSION بيستخدمه shopifyGQL و diag مع بعض (Step 5A ⑨).
+//   🟡 diag: سطرين `تطبيق شوبيفاي (Custom App)` و`شوبيفاي API version` (diagShopifyApp من الهيكل) +
+//      سطرين معلومة ℹ️ (من غير ok) للرصيد المتبقي وتكلفة آخر نداء (⑮). الحكم الكلي بقى `ok !== false`.
+//   ⚪ check-log-values.mjs → v3.2.
 // CHANGELOG v1.3.0 (27-12-2026) — Shopify Admin API 2026-01 → 2026-10 (URL الـ GraphQL في shopifyGQL + سطر diag)
 //   🟡 `ProductVariant.barcode` deprecated (= أول باركود بس) — لسه مستخدم في VARIANT_FIELDS · normalizeVariant ·
 //      فلتر المطابقة التامة في lookupBarcode (متغيّر بأكتر من باركود ممكن يتفلتر لو اتمسح غير الأول). شغّال على 2026-10.
@@ -38,7 +43,8 @@
 // §CONSTANTS
 // ══════════════════════════════════════════════════════════════
 const TOOL_NAME      = 'defect_products';
-const WORKER_VERSION = '1.3.0';
+const WORKER_VERSION = '1.4.0';
+const SHOPIFY_API_VERSION = '2026-10'; // ← ecommoda-constants §1 · مصدر واحد للنداء ولـ diag
 
 // الأداة دي واجهة واحدة (صفحة في هب المخزن) — القايمة البيضاء لـ appId مقفولة.
 const AUTH_APPS = new Set([TOOL_NAME]);
@@ -525,7 +531,7 @@ async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify',
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     let resp, text;
     try {
-      resp = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/2026-10/graphql.json`, {
+      resp = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
         body:    JSON.stringify({ query, variables }),
@@ -571,6 +577,36 @@ async function shopifyGQL(env, token, query, variables = {}, opName = 'shopify',
     return data;
   }
   throw lastErr || new Error(`${opName}: فشل غير معروف`);
+}
+
+// ─── §DIAG::shopifyApp — سطرين إلزاميين في `?action=diag` (Step 5A ⑨) ───
+// ① أنهي Custom App الـ Worker واخد منه صلاحياته ② الإصدار المطلوب ↔ اللي شوبيفاي نفّذت بيه فعلًا.
+// مستقلة بنداءها: مابتحتاجش تعديل في `shopifyGQL`، ومابترميش — الفشل سطر أحمر لوحده.
+async function diagShopifyApp(env, token, apiVersion) {
+  const A = 'تطبيق شوبيفاي (Custom App)', V = 'شوبيفاي API version';
+  try {
+    const resp = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/${apiVersion}/graphql.json`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
+      body: JSON.stringify({ query: '{ currentAppInstallation { app { title apiKey } } }' }),
+    });
+    const served = resp.headers.get('X-Shopify-API-Version');
+    const version = {
+      ok: served === apiVersion, label: V,
+      detail: served
+        ? `المطلوب ${apiVersion} · الفعلي ${served}` + (served === apiVersion ? '' : ' — الأداة شغّالة على إصدار غير المكتوب في الكود')
+        : `المطلوب ${apiVersion} · شوبيفاي ما رجّعتش الهيدر X-Shopify-API-Version`,
+    };
+    const data = await resp.json().catch(() => null);
+    const app = data?.data?.currentAppInstallation?.app;
+    const why = data?.errors?.map?.(e => e.message).join(' | ') || `HTTP ${resp.status}`;
+    return [
+      { ok: !!app?.title, label: A, detail: app?.title ? `${app.title} · Client ID ${app.apiKey}` : `تعذّر — ${why}` },
+      version,
+    ];
+  } catch (e) {
+    return [{ ok: false, label: A, detail: e.message }, { ok: false, label: V, detail: `المطلوب ${apiVersion} · ${e.message}` }];
+  }
 }
 
 // ─── §SHOPIFY::variants — البحث والقراءة ───
@@ -1908,12 +1944,18 @@ export default {
               { id: requireLocationId(env) }, 'diag:location');
             add(!!loc.data.location?.isActive, 'LOCATION_ID → موقع', loc.data.location ? `${loc.data.location.name} (${loc.data.location.isActive ? 'فعّال' : 'متوقف'})` : 'مش لاقي الموقع');
           } catch (e) { add(false, 'LOCATION_ID → موقع', e.message); }
+          // سطرين إلزاميين (Step 5A ⑨): اسم الـ Custom App + الإصدار المطلوب ↔ الفعلي
+          checks.push(...await diagShopifyApp(env, token, SHOPIFY_API_VERSION));
         } catch (e) { add(false, 'شوبيفاي', e.message); }
-        add(true, 'نسخة الـ API', 'API 2026-10 — @idempotent + changeFromQuantity إلزاميين ومستخدمين');
+        add(true, 'نسخة الـ API', `API ${SHOPIFY_API_VERSION} — @idempotent + changeFromQuantity إلزاميين ومستخدمين`);
         add(true, 'CORS', `Origin الحالي: ${request.headers.get('Origin') || '(مفيش)'} · المسموح: ${ALLOWED_ORIGINS.join(', ')}`);
         add(true, 'التوقيت', `${cairoDate()} (إزاحة القاهرة ${cairoOffsetMinutes(new Date())} دقيقة)`);
+        // ℹ️ معلومة (من غير ok) — الرصيد المتبقي وتكلفة آخر نداء كبندين منفصلين (Step 5A ⑮)
+        const t = _lastThrottle;
+        checks.push({ label: 'throttleStatus', detail: t ? `متاح ${t.currentlyAvailable} من ${t.maximumAvailable} · استعادة ${t.restoreRate}/ث` : 'مفيش نداء شوبيفاي ناجح لسه' });
+        checks.push({ label: 'actualQueryCost', detail: _lastQueryCost ? `${_lastQueryCost.op}: فعلي ${_lastQueryCost.actual} · مطلوب ${_lastQueryCost.requested}` : 'مفيش نداء شوبيفاي ناجح لسه' });
         return json({
-          ok: checks.every(c => c.ok), version: WORKER_VERSION, checks,
+          ok: checks.every(c => c.ok !== false), version: WORKER_VERSION, checks,
           // بندين منفصلين: الرصيد المتبقي، وتكلفة آخر نداء (Step 5A ⑮)
           throttleStatus: _lastThrottle, lastQueryCost: _lastQueryCost,
         }, 200, request);

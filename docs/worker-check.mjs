@@ -81,6 +81,8 @@ globalThis.fetch = async (url, init = {}) => {
   if (u.includes('/admin/oauth/access_token')) return new Response(JSON.stringify({ access_token: 'tok' }), { status: 200 });
   const { query, variables } = JSON.parse(init.body);
   const ok = (data) => new Response(JSON.stringify({ data, extensions: { cost: { requestedQueryCost: 5, actualQueryCost: 4, throttleStatus: { maximumAvailable: 1000, currentlyAvailable: 990, restoreRate: 50 } } } }), { status: 200 });
+  // diagShopifyApp (Step 5A ⑨) — الإصدار الفعلي بييجي من هيدر الرد
+  if (query.includes('currentAppInstallation { app')) return new Response(JSON.stringify({ data: { currentAppInstallation: { app: { title: 'Test-App', apiKey: 'cid' } } } }), { status: 200, headers: { 'X-Shopify-API-Version': '2026-10' } });
   if (query.includes('accessScopes')) return ok({ currentAppInstallation: { accessScopes: [{ handle: 'read_products' }, { handle: 'read_inventory' }, { handle: 'write_inventory' }] } });
   if (query.includes('location(id')) return ok({ location: { name: 'Main', isActive: true } });
   if (query.includes('nodes(ids')) return ok({ nodes: variables.ids[0].endsWith(VARIANT_ID) ? [variantNode()] : [null] });
@@ -184,12 +186,20 @@ test('WORKER_SECRET غايب = 500 (مش "Bearer undefined" مقبول)', async 
 });
 test('get_config بيرجّع النسخة', async () => {
   const d = await J(await call('get_config'));
-  assert.equal(d.version, '1.3.0'); assert.equal(d.tool, 'defect_products');
+  assert.equal(d.version, '1.4.0'); assert.equal(d.tool, 'defect_products');
 });
 test('diag: مصفوفة checks وكل بند ok + مفيش قيمة سر', async () => {
   const r = await call('diag'); const txt = await r.clone().text(); const d = await r.json();
   assert.ok(Array.isArray(d.checks) && d.checks.length >= 8);
-  assert.ok(d.checks.every(c => c.ok), JSON.stringify(d.checks.filter(c => !c.ok)));
+  // سطور المعلومة ℹ️ (throttleStatus · actualQueryCost) من غير ok — الفحص = مفيش ok:false
+  assert.ok(d.checks.every(c => c.ok !== false), JSON.stringify(d.checks.filter(c => c.ok === false)));
+  assert.ok(d.ok === true);
+  const app = d.checks.find(c => c.label === 'تطبيق شوبيفاي (Custom App)');
+  const ver = d.checks.find(c => c.label === 'شوبيفاي API version');
+  assert.ok(app?.ok && /Test-App · Client ID cid/.test(app.detail), JSON.stringify(app));
+  assert.ok(ver?.ok && ver.detail === 'المطلوب 2026-10 · الفعلي 2026-10', JSON.stringify(ver));
+  assert.ok(d.checks.some(c => c.label === 'throttleStatus' && c.ok === undefined));
+  assert.ok(d.checks.some(c => c.label === 'actualQueryCost' && c.ok === undefined));
   assert.ok(!txt.includes(SECRET)); assert.ok(d.throttleStatus && d.lastQueryCost);
 });
 
