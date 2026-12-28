@@ -121,6 +121,7 @@ node docs/worker-check.mjs       # 57 اختبار سلوكي محلي (D1/R2/ش
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
 | ecommoda-worker-builder | v4.6.1 |
+| ecommoda-html-builder | **v10.7.0** (الواجهة في هب المخزن — `Defect-Products.html` · هب v1.119.0 · 28-12-2026: الجدولين على `EcoTable` `mode:'server'`) |
 | ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | shopify-graphql-helper | v3.4.0 (§1B-ب/ج — بنود 2026-10 فقط: `changeFromQuantity` · STALE — باقي البنود ماتراجعتش) |
 
