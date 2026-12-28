@@ -65,7 +65,7 @@ const IMAGES = {
 };
 
 // ── شوبيفاي مزيّف ──────────────────────────────────────────
-const shop = { mode: 'ok', stock: 0, calls: [], idem: new Map(), suspended: false, tracked: true };
+const shop = { mode: 'ok', stock: 0, calls: [], idem: new Map(), suspended: false, tracked: true, reads: 0 };
 const VARIANT_ID = '49745809473858', ITEM_ID = '51000000001';
 function variantNode() {
   return {
@@ -85,10 +85,33 @@ globalThis.fetch = async (url, init = {}) => {
   if (query.includes('location(id')) return ok({ location: { name: 'Main', isActive: true } });
   if (query.includes('nodes(ids')) return ok({ nodes: variables.ids[0].endsWith(VARIANT_ID) ? [variantNode()] : [null] });
   if (query.includes('productVariants')) return ok({ productVariants: { nodes: [variantNode()] } });
+  if (query.includes('inventoryItem(id')) {
+    shop.reads++;
+    return ok({ inventoryItem: { id: variables.id, inventoryLevel: { quantities: [{ name: 'available', quantity: shop.stock }] } } });
+  }
   if (query.includes('inventoryAdjustQuantities')) {
     const key = /@idempotent\(key: "([^"]+)"\)/.exec(query)?.[1] ?? null;
     const input = variables.input; const delta = input.changes[0].delta;
-    shop.calls.push({ key, delta, reason: input.reason, ref: input.referenceDocumentUri, name: input.name });
+    const changeFrom = input.changes[0].changeFromQuantity;
+    shop.calls.push({ key, delta, reason: input.reason, ref: input.referenceDocumentUri, name: input.name, changeFrom });
+    // 2026-04+: changeFromQuantity إلزامي (غيابه INVALID_FIELD_ARGUMENTS) و STALE بيتفحص **قبل** المفتاح
+    if (changeFrom === undefined) return new Response(JSON.stringify({ errors: [{ message: 'changeFromQuantity required', extensions: { code: 'INVALID_FIELD_ARGUMENTS' } }] }), { status: 200 });
+    // IDEMPOTENCY_CONCURRENT_REQUEST: طلب تاني بنفس المفتاح شغّال — `concurrentDone` = الطلب التاني اتنفّذ (والمفتاح اتسجّل)
+    if (shop.mode === 'concurrentDone' && !shop.idem.has(key)) {
+      shop.stock += delta;
+      shop.idem.set(key, { createdAt: new Date().toISOString(), reason: input.reason, changes: [{ name: 'available', delta, quantityAfterChange: shop.stock }] });
+    }
+    if (shop.mode === 'concurrent' || shop.mode === 'concurrentDone') {
+      return ok({ inventoryAdjustQuantities: { userErrors: [{ field: null, message: 'This request is currently in progress, please try again.', code: 'IDEMPOTENCY_CONCURRENT_REQUEST' }], inventoryAdjustmentGroup: null } });
+    }
+    if (shop.mode === 'prevFailed') {
+      return ok({ inventoryAdjustQuantities: { userErrors: [{ field: null, message: 'A previous request with this idempotency key failed. Retry with a new idempotency key.', code: 'IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED' }], inventoryAdjustmentGroup: null } });
+    }
+    if (shop.mode === 'saleBeforeWrite') { shop.stock -= (shop.saleQty ?? 1); shop.mode = 'ok'; }   // بيعة بين القراءة والكتابة
+    if (changeFrom !== shop.stock) {
+      if (shop.mode === 'lost') throw new TypeError('network down');   // الشبكة لسه واقعة — الرد (STALE) ضاع هو كمان
+      return ok({ inventoryAdjustQuantities: { userErrors: [{ field: ['input', 'changes', '0', 'changeFromQuantity'], message: 'The specified compare quantity does not match the current quantity.', code: 'CHANGE_FROM_QUANTITY_STALE' }], inventoryAdjustmentGroup: null } });
+    }
     if (shop.mode === 'topError') return new Response(JSON.stringify({ errors: [{ message: 'Access denied for inventoryAdjustQuantities' }] }), { status: 200 });
     if (shop.mode === 'userError') return ok({ inventoryAdjustQuantities: { userErrors: [{ field: ['input'], message: 'Quantity invalid', code: 'INVALID' }], inventoryAdjustmentGroup: null } });
     if (shop.mode === 'emptyChanges') return ok({ inventoryAdjustQuantities: { userErrors: [], inventoryAdjustmentGroup: { createdAt: 'x', reason: input.reason, changes: [] } } });
@@ -125,7 +148,7 @@ function reset() {
   for (const t of ['defect_images', 'defects', 'defect_types', 'logs', 'log_value_alerts']) sqlite.exec(`DELETE FROM ${t}`);
   sqlite.exec(`DELETE FROM employees`);
   sqlite.prepare(`INSERT INTO employees (username, display_name, pin) VALUES (?, ?, ?)`).run(EMP, 'Test Emp', '1234');
-  Object.assign(shop, { mode: 'ok', stock: 5, calls: [], suspended: false, tracked: true }); shop.idem.clear();
+  Object.assign(shop, { mode: 'ok', stock: 5, calls: [], suspended: false, tracked: true, reads: 0, saleQty: 1 }); shop.idem.clear();
   r2.clear(); IMAGES.failDelete = false;
 }
 async function newType(name = 'خياطة مفتوحة') {
@@ -161,7 +184,7 @@ test('WORKER_SECRET غايب = 500 (مش "Bearer undefined" مقبول)', async 
 });
 test('get_config بيرجّع النسخة', async () => {
   const d = await J(await call('get_config'));
-  assert.equal(d.version, '1.1.0'); assert.equal(d.tool, 'defect_products');
+  assert.equal(d.version, '1.3.0'); assert.equal(d.tool, 'defect_products');
 });
 test('diag: مصفوفة checks وكل بند ok + مفيش قيمة سر', async () => {
   const r = await call('diag'); const txt = await r.clone().text(); const d = await r.json();
@@ -199,7 +222,7 @@ test('تسجيل عادي: خصم 1 + صف done + لوج واحد + مفتاح i
   assert.equal(res.defect.availableBefore, 5); assert.equal(res.defect.availableAfter, 4);
   assert.equal(shop.calls.length, 1);
   assert.equal(shop.calls[0].delta, -1); assert.equal(shop.calls[0].reason, 'damaged'); assert.equal(shop.calls[0].name, 'available');
-  assert.match(shop.calls[0].key, /^[0-9a-f-]{36}:deduct$/);
+  assert.match(shop.calls[0].key, /^[0-9a-f-]{36}:deduct:5$/); assert.equal(shop.calls[0].changeFrom, 5);
   assert.match(shop.calls[0].ref, /^gid:\/\/Defect-Products\/Defect\/\d+$/);
   const logs = qa(`SELECT * FROM logs WHERE type='registered'`);
   assert.equal(logs.length, 1); assert.equal(JSON.parse(logs[0].extra).result, 'success'); assert.equal(logs[0].delta, -1);
@@ -289,6 +312,82 @@ test('صف معلّق أقدم من النافذة → مرفوض (مراجعة 
   assert.equal(r.status, 'rejected'); assert.equal(shop.calls.length, n);
 });
 
+test('2026-10: حركة بين القراءة والكتابة (STALE أول محاولة، الرصيد ≠ المتوقع) → error + الصف اتمسح + مفيش خصم', async () => {
+  shop.mode = 'saleBeforeWrite'; shop.saleQty = 2;
+  const { res } = await register();
+  assert.equal(res.status, 'error'); assert.match(res.message, /اتغيّر/);
+  assert.equal(shop.stock, 3, 'الحركة بس — مفيش خصم من الأداة');
+  assert.equal(q1(`SELECT COUNT(*) c FROM defects`).c, 0);
+});
+test('2026-10: بيعة واحدة بين القراءة والكتابة (STALE أول محاولة = نفس المتوقع) → warning/unconfirmed مش نجاح', async () => {
+  shop.mode = 'saleBeforeWrite'; shop.saleQty = 1;
+  const { res } = await register();
+  assert.equal(res.status, 'warning'); assert.equal(res.defect.deductState, 'unconfirmed');
+  assert.equal(shop.stock, 4);
+});
+test('2026-10: الرد ضاع ثم بيعة ثم إعادة → STALE وتعارض: warning ومفيش خصم تاني', async () => {
+  shop.mode = 'lost';
+  const { body } = await register(); shop.mode = 'ok';
+  assert.equal(shop.stock, 4); shop.stock = 3;                    // بيعة بعد الخصم
+  const retry = await J(await call('register_defect', { body }));
+  assert.equal(retry.status, 'warning'); assert.equal(shop.stock, 3, 'ممنوع خصم أعمى');
+  assert.equal(shop.calls.at(-1).changeFrom, 5, 'الإعادة بنفس changeFrom بتاع أول محاولة');
+});
+test('2026-10: رجوع ستوك معلّق من غير صف سجل فيه changeFrom → مرفوض ومفيش كتابة', async () => {
+  const { res } = await register(); const id = res.defect.id;
+  sqlite.prepare(`UPDATE defects SET restock_state='unconfirmed', pending_op='repair', status_changed_at=? WHERE id=?`).run(new Date().toISOString(), id);
+  const n = shop.calls.length;
+  const r = await J(await call('set_status', { body: { employee: EMP, defectId: id, status: 'repaired' } }));
+  assert.equal(r.status, 'rejected'); assert.equal(shop.calls.length, n); assert.equal(shop.stock, 4);
+});
+test('2026-10: available_before = null في أول محاولة → rejected (مفيش نداء) + الصف اتمسح', async () => {
+  sqlite.exec(`CREATE TRIGGER null_avail AFTER INSERT ON defects BEGIN UPDATE defects SET available_before = NULL WHERE id = NEW.id; END`);
+  try {
+    const { res } = await register();
+    assert.equal(res.status, 'error'); assert.match(res.message, /changeFromQuantity/);
+    assert.equal(shop.calls.length, 0); assert.equal(shop.stock, 5);
+    assert.equal(q1(`SELECT COUNT(*) c FROM defects`).c, 0);
+  } finally { sqlite.exec(`DROP TRIGGER null_avail`); }
+});
+test('2026-10: available_before = null في إعادة → unknown (الأولى ممكن تكون كتبت) ومفيش نداء', async () => {
+  shop.mode = 'lost'; const { body } = await register(); shop.mode = 'ok';
+  sqlite.exec(`UPDATE defects SET available_before = NULL`);
+  const n = shop.calls.length;
+  const r = await J(await call('register_defect', { body }));
+  assert.equal(r.status, 'warning'); assert.equal(r.defect.deductState, 'unconfirmed');
+  assert.equal(shop.calls.length, n); assert.equal(shop.stock, 4);
+});
+test('2026-10: IDEMPOTENCY_CONCURRENT_REQUEST أول محاولة → warning/unconfirmed، والإعادة = success بخصم واحد بس', async () => {
+  shop.mode = 'concurrentDone';
+  const { body, res } = await register();
+  assert.equal(res.status, 'warning'); assert.equal(res.defect.deductState, 'unconfirmed'); assert.match(res.error, /لسه شغّالة/);
+  assert.equal(shop.stock, 4);
+  shop.mode = 'ok';
+  const retry = await J(await call('register_defect', { body }));
+  assert.equal(retry.status, 'success'); assert.equal(shop.stock, 4, 'ممنوع خصم تاني');
+});
+test('2026-10: IDEMPOTENCY_CONCURRENT_REQUEST على إعادة والرصيد = المتوقع → success (confirmedByRead)', async () => {
+  shop.mode = 'lost'; const { body } = await register();
+  assert.equal(shop.stock, 4);
+  shop.mode = 'concurrent';
+  const retry = await J(await call('register_defect', { body }));
+  assert.equal(retry.status, 'success'); assert.equal(retry.defect.deductState, 'done'); assert.equal(shop.stock, 4);
+  const lg = qa(`SELECT extra FROM logs WHERE type='registered' ORDER BY id DESC LIMIT 1`);
+  assert.equal(JSON.parse(lg[0].extra).confirmedByRead, true);
+});
+test('2026-10: IDEMPOTENCY_CONCURRENT_REQUEST على رجوع ستوك والرصيد مش المتوقع → warning/unconfirmed مش rejected', async () => {
+  const { res } = await register(); const id = res.defect.id;
+  shop.mode = 'concurrent';
+  const r = await J(await call('set_status', { body: { employee: EMP, defectId: id, status: 'repaired' } }));
+  assert.equal(r.status, 'warning'); assert.equal(r.defect.restockState, 'unconfirmed'); assert.equal(shop.stock, 4);
+});
+test('2026-10: IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED → error صريح + الصف اتمسح + مفيش خصم', async () => {
+  shop.mode = 'prevFailed';
+  const { res } = await register();
+  assert.equal(res.status, 'error'); assert.match(res.message, /محاولة سابقة/);
+  assert.equal(shop.stock, 5); assert.equal(q1(`SELECT COUNT(*) c FROM defects`).c, 0);
+});
+
 // ── 4) تغيير الحالة / الإصلاح / الإلغاء ─────────────────────
 test('قابل ↔ غير قابل للإصلاح بدون أثر على المخزون + already لو نفس الحالة', async () => {
   const { res } = await register(); const id = res.defect.id;
@@ -305,7 +404,7 @@ test('اتصلحت: +1 للستوك (reason=restock) وبعدين نهائية',
   const r = await J(await call('set_status', { body: { employee: EMP, defectId: id, status: 'repaired' } }));
   assert.equal(r.status, 'success'); assert.equal(r.defect.status, 'repaired'); assert.equal(r.defect.restockState, 'done');
   assert.equal(shop.stock, 5);
-  assert.equal(shop.calls[1].delta, 1); assert.equal(shop.calls[1].reason, 'restock'); assert.match(shop.calls[1].key, /:restock$/);
+  assert.equal(shop.calls[1].delta, 1); assert.equal(shop.calls[1].reason, 'restock'); assert.match(shop.calls[1].key, /:restock:4$/); assert.equal(shop.calls[1].changeFrom, 4);
   const again = await J(await call('set_status', { body: { employee: EMP, defectId: id, status: 'repaired' } }));
   assert.equal(again.status, 'already'); assert.equal(shop.stock, 5);
   const back = await J(await call('set_status', { body: { employee: EMP, defectId: id, status: 'unrepairable' } }));
@@ -350,7 +449,7 @@ test('إلغاء: +1 (reason=correction) وبعدين already، ومينفعش �
   const { res } = await register(); const id = res.defect.id;
   const c = await J(await call('cancel_defect', { body: { employee: EMP, defectId: id } }));
   assert.equal(c.status, 'success'); assert.equal(c.defect.status, 'cancelled'); assert.equal(shop.stock, 5);
-  assert.equal(shop.calls[1].reason, 'correction'); assert.match(shop.calls[1].key, /:cancel$/);
+  assert.equal(shop.calls[1].reason, 'correction'); assert.match(shop.calls[1].key, /:cancel:4$/); assert.equal(shop.calls[1].changeFrom, 4);
   assert.equal((await J(await call('cancel_defect', { body: { employee: EMP, defectId: id } }))).status, 'already');
   assert.equal((await J(await call('set_status', { body: { employee: EMP, defectId: id, status: 'repaired' } }))).status, 'rejected');
   const r2 = (await register()).res.defect.id;
